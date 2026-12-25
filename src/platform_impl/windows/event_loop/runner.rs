@@ -14,6 +14,7 @@ use crate::platform_impl::platform::event_loop::{WindowData, GWL_USERDATA};
 use crate::platform_impl::platform::get_window_long;
 use crate::window::WindowId;
 
+use super::mouse_motion::MotionTracker;
 use super::ControlFlow;
 
 pub(crate) type EventLoopRunnerShared<T> = Rc<EventLoopRunner<T>>;
@@ -23,6 +24,9 @@ type EventHandler<T> = Cell<Option<Box<dyn FnMut(Event<T>)>>>;
 pub(crate) struct EventLoopRunner<T: 'static> {
     // The event loop's win32 handles
     pub(super) thread_msg_target: HWND,
+
+    // Shared by the raw input target and each window's focus handler.
+    pub(super) mouse_motion: RefCell<MotionTracker>,
 
     // Setting this will ensure pump_events will return to the external
     // loop asap. E.g. set after each RedrawRequested to ensure pump_events
@@ -64,6 +68,7 @@ impl<T> EventLoopRunner<T> {
     pub(crate) fn new(thread_msg_target: HWND) -> EventLoopRunner<T> {
         EventLoopRunner {
             thread_msg_target,
+            mouse_motion: RefCell::default(),
             interrupt_msg_dispatch: Cell::new(false),
             runner_state: Cell::new(RunnerState::Uninitialized),
             control_flow: Cell::new(ControlFlow::default()),
@@ -106,6 +111,7 @@ impl<T> EventLoopRunner<T> {
     pub(crate) fn reset_runner(&self) {
         let EventLoopRunner {
             thread_msg_target: _,
+            mouse_motion,
             interrupt_msg_dispatch,
             runner_state,
             panic_error,
@@ -115,6 +121,7 @@ impl<T> EventLoopRunner<T> {
             event_handler,
             event_buffer: _,
         } = self;
+        mouse_motion.borrow_mut().clear();
         interrupt_msg_dispatch.set(false);
         runner_state.set(RunnerState::Uninitialized);
         panic_error.set(None);

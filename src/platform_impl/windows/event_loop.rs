@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+mod mouse_motion;
 mod runner;
 
 use std::cell::Cell;
@@ -16,7 +17,9 @@ use std::{mem, panic, ptr};
 
 use crate::utils::Lazy;
 
-use windows_sys::Win32::Devices::HumanInterfaceDevice::MOUSE_MOVE_RELATIVE;
+use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+    MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
+};
 use windows_sys::Win32::Foundation::{
     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
@@ -44,13 +47,14 @@ use windows_sys::Win32::UI::Input::Touch::{
 use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
-    CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
-    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
-    PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
-    SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
-    WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+    GetMenu, GetSystemMetrics, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos,
+    TranslateMessage, CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA,
+    HTCAPTION, HTCLIENT, MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
+    PM_REMOVE, PT_PEN, PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE,
+    SC_RESTORE, SIZE_MAXIMIZED, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS, WMSZ_BOTTOM,
+    WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
@@ -89,6 +93,7 @@ use crate::platform_impl::platform::{
 use crate::window::{
     CustomCursor as RootCustomCursor, CustomCursorSource, Theme, WindowId as RootWindowId,
 };
+use mouse_motion::Desktop;
 use runner::{EventLoopRunner, EventLoopRunnerShared};
 
 use super::window::set_skip_taskbar;
@@ -1025,6 +1030,8 @@ fn update_modifiers(window: HWND, userdata: &WindowData) {
 unsafe fn gain_active_focus(window: HWND, userdata: &WindowData) {
     use crate::event::WindowEvent::Focused;
 
+    // We may have missed absolute reports while another application had focus.
+    userdata.event_loop_runner.mouse_motion.borrow_mut().clear();
     update_modifiers(window, userdata);
 
     userdata.send_event(Event::WindowEvent {
@@ -2512,7 +2519,10 @@ unsafe extern "system" fn thread_event_target_callback(
         WM_INPUT_DEVICE_CHANGE => {
             let event = match wparam as u32 {
                 GIDC_ARRIVAL => DeviceEvent::Added,
-                GIDC_REMOVAL => DeviceEvent::Removed,
+                GIDC_REMOVAL => {
+                    userdata.event_loop_runner.mouse_motion.borrow_mut().remove(lparam);
+                    DeviceEvent::Removed
+                },
                 _ => unreachable!(),
             };
 
@@ -2566,30 +2576,44 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
     if data.header.dwType == RIM_TYPEMOUSE {
         let mouse = unsafe { data.data.mouse };
 
-        if util::has_flag(mouse.usFlags as u32, MOUSE_MOVE_RELATIVE) {
-            let x = mouse.lLastX as f64;
-            let y = mouse.lLastY as f64;
+        // MOUSE_MOVE_RELATIVE is zero. Only absolute reports need desktop coordinates.
+        let flags = u32::from(mouse.usFlags);
+        let desktop = if util::has_flag(flags, MOUSE_MOVE_ABSOLUTE) {
+            let virtual_desktop = util::has_flag(flags, MOUSE_VIRTUAL_DESKTOP);
+            let (width, height) = if virtual_desktop {
+                (SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN)
+            } else {
+                (SM_CXSCREEN, SM_CYSCREEN)
+            };
+            Some(Desktop {
+                virtual_desktop,
+                width: unsafe { GetSystemMetrics(width) },
+                height: unsafe { GetSystemMetrics(height) },
+            })
+        } else {
+            None
+        };
 
-            if x != 0.0 {
-                userdata.send_event(Event::DeviceEvent {
-                    device_id,
-                    event: Motion { axis: 0, value: x },
-                });
-            }
+        // Release the borrow before dispatch, which can re-enter the event loop.
+        let (x, y) = userdata.event_loop_runner.mouse_motion.borrow_mut().delta(
+            data.header.hDevice,
+            (mouse.lLastX, mouse.lLastY),
+            desktop,
+        );
 
-            if y != 0.0 {
-                userdata.send_event(Event::DeviceEvent {
-                    device_id,
-                    event: Motion { axis: 1, value: y },
-                });
-            }
+        if x != 0.0 {
+            userdata
+                .send_event(Event::DeviceEvent { device_id, event: Motion { axis: 0, value: x } });
+        }
 
-            if x != 0.0 || y != 0.0 {
-                userdata.send_event(Event::DeviceEvent {
-                    device_id,
-                    event: MouseMotion { delta: (x, y) },
-                });
-            }
+        if y != 0.0 {
+            userdata
+                .send_event(Event::DeviceEvent { device_id, event: Motion { axis: 1, value: y } });
+        }
+
+        if x != 0.0 || y != 0.0 {
+            userdata
+                .send_event(Event::DeviceEvent { device_id, event: MouseMotion { delta: (x, y) } });
         }
 
         let button_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
